@@ -1,474 +1,381 @@
-# cdc-sample
+# rdbms-kafkaconnect-cdc-sample
 
-## Abstract
+Trigger-based **Change Data Capture (CDC)** from any relational database to **Apache Kafka** using the
+**Kafka Connect JDBC Source connector**. Ready-to-run examples are included for **PostgreSQL** and **Oracle**.
+Any database with a JDBC driver (MySQL/MariaDB, SQL Server, Db2, …) follows the same pattern.
 
-This reference architecture presents a scalable solution for real-time data synchronization from an Oracle database to
-Apache Kafka using Kafka Connect JDBC or Debezium. The solution captures changes from the database using triggers that
-populate a CHANGE_TRACKING table, which Kafka Connect polls to stream events to Kafka topics. This architecture enables
-seamless integration with downstream systems and supports event-driven microservices. The document includes
-architectural
-diagrams, SQL scripts, trigger logic, a step-by-step validation guide, and Kafka Connect configuration for end-to-end
-implementation.
+## Table of contents
 
-## Architecture Diagram
+- [How it works](#how-it-works)
+- [Trigger-based CDC vs log-based CDC (Debezium)](#trigger-based-cdc-vs-log-based-cdc-debezium)
+- [Project layout](#project-layout)
+- [Prerequisites](#prerequisites)
+- [Quick start](#quick-start)
+- [Services and ports](#services-and-ports)
+- [Data model](#data-model)
+- [End-to-end test](#end-to-end-test)
+- [Connector configuration](#connector-configuration)
+- [Kafka Connect REST cheat sheet](#kafka-connect-rest-cheat-sheet)
+- [Troubleshooting: "connector is RUNNING but no events arrive"](#troubleshooting-connector-is-running-but-no-events-arrive)
+- [Adding another database](#adding-another-database)
+- [Limitations and production notes](#limitations-and-production-notes)
+- [Versions](#versions)
 
-         ┌──────────────────────────┐
-         │      Oracle Database     │
-         │ ┌──────────────────────┐ │
-         │ │  Application Tables  │ │
-         │ └──────────────────────┘ │
-         │            ▲             │
-         │            │ (Trigger)   │
-         │            ▼             │
-         │ ┌──────────────────────┐ │
-         │ │   CHANGE_TRACKING    │ │
-         │ └──────────────────────┘ │
-         └───────────┬──────────────┘
-                     │ (CDC Polling)
-                     ▼
-        ┌──────────────────────────┐
-        │     Kafka Connect        │
-        │  (JDBC or Debezium CDC)  │
-        └───────────┬──────────────┘
-                     │ (JSON Events)
-                     ▼
-        ┌──────────────────────────┐
-        │        Kafka Broker      │
-        │ (Topic: oracle_events)   │
-        └───────────┬──────────────┘
-                     │
-        ┌───────────▼────────────┐
-        │     Kafka Consumers    │
-        │ (External Systems/APIs)│
-        └────────────────────────┘
+## How it works
 
-## How to set up oracledb using docker
+```
+ ┌──────────────── Relational DB (Postgres / Oracle / …) ───────────────┐
+ │                                                                      │
+ │  INSERT / UPDATE / DELETE                                            │
+ │          │                                                           │
+ │          ▼                                                           │
+ │   ┌──────────────┐  AFTER ROW trigger   ┌──────────────────────────┐ │
+ │   │    ORDERS    │ ───────────────────► │     CHANGE_TRACKING      │ │
+ │   └──────────────┘  (same transaction)  │  id, type, data (JSON),  │ │
+ │                                         │  data_base64, created_at │ │
+ │                                         └────────────┬─────────────┘ │
+ └──────────────────────────────────────────────────────┼───────────────┘
+                                                        │ JDBC polling (every 1 s)
+                                                        │ mode = timestamp+incrementing
+                                                        ▼
+                                    ┌──────────────────────────────────┐
+                                    │  Kafka Connect                   │
+                                    │  JdbcSourceConnector             │
+                                    │  + ValueToKey / ExtractField SMT │
+                                    └────────────────┬─────────────────┘
+                                                     │ JSON, key = change id
+                                                     ▼
+                                    ┌──────────────────────────────────┐
+                                    │  Kafka topics                    │
+                                    │   cdc.postgres.change_tracking   │
+                                    │   cdc.oracle.CHANGE_TRACKING     │
+                                    └────────────────┬─────────────────┘
+                                                     ▼
+                                           downstream consumers
+```
 
-1. In a web browser, sign in to the Oracle Container Registry using an Oracle account
-   at https://container-registry.oracle.com.
+1. An `AFTER INSERT OR UPDATE OR DELETE … FOR EACH ROW` trigger on the business table (`ORDERS`) writes one row
+   per change into `CHANGE_TRACKING`. It does this **in the same transaction**, so a change event exists only if
+   the business change committed (transactional outbox).
+2. The JDBC Source connector polls `CHANGE_TRACKING` with `mode=timestamp+incrementing`. It reads rows newer than
+   the last `(created_at, id)` it committed to its offsets.
+3. Each row becomes one Kafka record. The value is the row as JSON. The key is the change `id`.
 
-2. Select the profile name. Select the profile name, and in the profile menu that appears select **Auth Token**.
+## Trigger-based CDC vs log-based CDC (Debezium)
 
-3. Generate the **Secret Key**. Select Generate Secret Key and note down the secret key. This is only displayed once,
-   during the initial generation.
+|                        | Trigger + JDBC source (this repo)                  | Log-based (Debezium)                                      |
+|------------------------|----------------------------------------------------|-----------------------------------------------------------|
+| DB privileges / setup  | Normal user, a table and a trigger                 | Logical replication / LogMiner / supplemental logging     |
+| Works with any RDBMS   | Yes, anything with a JDBC driver                   | Only DBs with a Debezium connector                        |
+| Event shape            | You design it (outbox-style payload)               | Raw row-level before/after images                         |
+| Write overhead         | One extra insert per change                        | None on the write path                                    |
+| Latency                | Poll interval + `timestamp.delay.interval.ms`      | Sub-second                                                |
+| Deletes / before image | Only what the trigger writes                       | Built in                                                  |
 
-4. (Optional) Regenerate the Secret Key. If you lose or forget the secret key, generate a new one by selecting Delete
-   Secret Key, then select Generate Secret Key again.
+Choose this approach when you can't get replication/LogMiner privileges, when you want a curated event payload
+(outbox pattern), or when you need one approach that works for every database.
 
-5. Navigate to `database -> express` and accept the license agreement.
+## Project layout
 
-### Docker login
+```
+.docker/
+├── .env                                  # versions, credentials
+├── docker-compose.yml                    # core stack + one profile per database
+├── kafka-connect/Dockerfile              # Connect worker with the JDBC connector + current drivers baked in
+└── provision/
+    ├── connectors/
+    │   ├── postgres-cdc-source.json      # flat connector config (connector name = file name)
+    │   └── oracle-cdc-source.json
+    ├── postgres/01_init.sql              # ORDERS, CHANGE_TRACKING, trigger (runs on first start)
+    ├── oracle/01_init.sql
+    └── scripts/deploy-connector.sh       # idempotent PUT /connectors/<name>/config
+```
+
+## Prerequisites
+
+- Docker with Compose v2 (`docker compose`). Give Docker Desktop at least **8 GB RAM** and **~15 GB disk**.
+- Optional: `jq` and `psql` / `sqlplus` on the host. Every command below also works through `docker exec`.
+
+All images are multi-arch, so they run natively on Apple Silicon. Oracle uses the community image
+[`gvenzl/oracle-free`](https://hub.docker.com/r/gvenzl/oracle-free) (Oracle Database 23ai Free). It needs **no Oracle
+registry login** and no amd64 emulation.
+
+## Quick start
 
 ```bash
-   docker login container-registry.oracle.com -u your-email@example.com
-   # Enter the auth token when prompted for password
+cd .docker
+
+# PostgreSQL only (fastest)
+docker compose --profile postgres up -d --build
+
+# Oracle only
+docker compose --profile oracle up -d --build
+
+# Both
+docker compose --profile postgres --profile oracle up -d --build
 ```
 
-### Pull the image
+Each database profile also starts a one-shot `connect-init-<db>` container. It waits until Kafka Connect and the
+database are healthy, then registers that database's connector. Check it with:
 
 ```bash
-  docker pull --platform=linux/amd64  container-registry.oracle.com/database/express:latest
+docker compose ps -a
+docker logs connect-init-postgres      # or connect-init-oracle
 ```
 
-### Run docker-compose
+Stop the stack and remove all data, including the database volumes and connector offsets:
 
 ```bash
-  docker-compose up -d
+docker compose --profile postgres --profile oracle down -v
 ```
 
-### Connection details
+> The SQL init scripts only run when a database volume is **empty**. After you change them, run `down -v`.
 
-| Item        | Value                 |
-|-------------|-----------------------|
-| Host        | `localhost`           |
-| Port        | `1521`                |
-| SID/Service | `XEPDB1` or `XE`      |
-| Username    | `SYSTEM`              |
-| Password    | `MySecurePassword123` |
+## Services and ports
 
-| Field            | Value                                                    |
-|------------------|----------------------------------------------------------|
-| **Host**         | `localhost`                                              |
-| **Port**         | `1521`                                                   |
-| **Service Name** | `XEPDB1` (for 21c XE)                                    |
-| **SID**          | `XE` (if you’re using SID-style connection)              |
-| **Username**     | `SYSTEM`                                                 |
-| **Password**     | `MySecurePassword123` (as per your `docker-compose.yml`) |
+| Service         | URL / host port                         | Notes                                             |
+|-----------------|-----------------------------------------|---------------------------------------------------|
+| Kafka broker    | `localhost:9092` (in Docker: `broker:29092`) | KRaft, single node                           |
+| Schema Registry | http://localhost:8081                   | only used if you switch to Avro/Protobuf          |
+| Kafka Connect   | http://localhost:8083                   | REST API                                          |
+| kafbat UI       | http://localhost:8080                   | topics, messages, connectors                      |
+| PostgreSQL      | `localhost:5432`, db `postgres`         | `postgres` / `postgres`                           |
+| Oracle          | `localhost:1521`, service `FREEPDB1`    | app schema `APP` / `AppPassword123`; `SYSTEM` / `MySecurePassword123` |
 
-### Connect using SQL Developer (GUI)
+Credentials are in [`.docker/.env`](.docker/.env). Connector configs never contain passwords: they use
+`${env:…}` placeholders, which the Connect worker resolves through `EnvVarConfigProvider`.
 
-1. Download and open [Oracle SQL Developer](https://www.oracle.com/tools/downloads/sqldev-downloads.html).
-2. Create a new connection:
+### Connecting with a SQL client
 
-    * **Username**: `SYSTEM`
-    * **Password**: `MySecurePassword123`
-    * **Hostname**: `localhost`
-    * **Port**: `1521`
-    * **Service name**: `XEPDB1` (not SID)
-3. Click **Test**, then **Connect**.
+| Field         | PostgreSQL  | Oracle                          |
+|---------------|-------------|---------------------------------|
+| Host / Port   | `localhost:5432` | `localhost:1521`           |
+| Database      | `postgres`  | Service name **`FREEPDB1`** (not a SID) |
+| User          | `postgres`  | `APP`                           |
+| Password      | `postgres`  | `AppPassword123`                |
+| JDBC URL      | `jdbc:postgresql://localhost:5432/postgres` | `jdbc:oracle:thin:@//localhost:1521/FREEPDB1` |
 
----
+> **Oracle SQL Developer / DBeaver / IntelliJ often have autocommit OFF.** Changes you don't `COMMIT` are visible
+> in your own session but **never** reach Kafka. See [Troubleshooting](#troubleshooting-connector-is-running-but-no-events-arrive).
 
-## Database set up
+## Data model
 
-### Oracledb
+The same model is used for every database. Full DDL: [`postgres/01_init.sql`](.docker/provision/postgres/01_init.sql),
+[`oracle/01_init.sql`](.docker/provision/oracle/01_init.sql).
 
-``` sql
--- Create ORDERS table
-CREATE TABLE ORDERS (
-  ID              NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  CUSTOMER_ID     NUMBER NOT NULL,
-  ORDER_DATE      DATE DEFAULT SYSDATE NOT NULL,
-  STATUS          VARCHAR2(20 CHAR) DEFAULT 'PENDING' NOT NULL,
-  TOTAL_AMOUNT    NUMBER(10, 2) NOT NULL,
-  CURRENCY        VARCHAR2(3 CHAR) DEFAULT 'USD' NOT NULL,
-  NOTES           VARCHAR2(500 CHAR),
-  CREATED_AT    TIMESTAMP(9) DEFAULT SYSTIMESTAMP NOT NULL
-);
+`CHANGE_TRACKING` (the outbox table):
 
--- Create CHANGE_TRACKING table
-CREATE TABLE CHANGE_TRACKING (
-   ID                  NUMBER(19,0) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-   TABLE_NAME          VARCHAR2(100 CHAR) NOT NULL,
-   TYPE                VARCHAR2(20 CHAR) NOT NULL,
-   DATA_CONTENT_TYPE   VARCHAR2(100 CHAR),
-   DATA                CLOB CONSTRAINT CHK_JSON_DATA CHECK (DATA IS JSON),
-   DATA_BASE64         CLOB,
-   CREATED_AT    TIMESTAMP(9) DEFAULT SYSTIMESTAMP NOT NULL
-);
+| Column              | Type                       | Description                                                   |
+|---------------------|----------------------------|---------------------------------------------------------------|
+| `id`                | bigint / `NUMBER(18,0)` identity | Monotonic id. Used as the **incrementing** column and the Kafka key |
+| `table_name`        | varchar                    | Source table (`ORDERS`)                                       |
+| `type`              | varchar                    | `INSERT` / `UPDATE` / `DELETE`                                |
+| `data_content_type` | varchar                    | `application/json`                                            |
+| `data`              | JSONB / CLOB `IS JSON`     | Row image: NEW for insert/update, OLD for delete              |
+| `data_base64`       | text / CLOB                | `data` base64-encoded (single line)                           |
+| `created_at`        | timestamp(6), **UTC**      | Used as the **timestamp** column                              |
 
--- Trigger function for ORDERS change tracking
-CREATE OR REPLACE TRIGGER TRG_ORDERS_CHANGE_TRACKING
-AFTER INSERT OR UPDATE OR DELETE ON ORDERS
-FOR EACH ROW
-DECLARE
-  v_action_type   VARCHAR2(10);
-  v_json_data     CLOB;
-  v_data_base64   CLOB;
-BEGIN
-  IF INSERTING THEN
-    v_action_type := 'INSERT';
-    v_json_data := TO_CLOB(JSON_OBJECT(
-      'id' VALUE :NEW.ID,
-      'customer_id' VALUE :NEW.CUSTOMER_ID,
-      'order_date' VALUE TO_CHAR(:NEW.ORDER_DATE, 'YYYY-MM-DD"T"HH24:MI:SS'),
-      'status' VALUE :NEW.STATUS,
-      'total_amount' VALUE TO_CHAR(:NEW.TOTAL_AMOUNT),
-      'currency' VALUE :NEW.CURRENCY,
-      'notes' VALUE :NEW.NOTES,
-      'created_at' VALUE TO_CHAR(:NEW.CREATED_AT, 'YYYY-MM-DD"T"HH24:MI:SS')
-    ));
+`created_at` is always written in UTC by the database (`now() AT TIME ZONE 'UTC'` / `SYS_EXTRACT_UTC(SYSTIMESTAMP)`),
+and the connector runs with `db.timezone=UTC`. So the result doesn't depend on the client's or server's time zone.
 
-  ELSIF UPDATING THEN
-    v_action_type := 'UPDATE';
-    v_json_data := TO_CLOB(JSON_OBJECT(
-      'id' VALUE :NEW.ID,
-      'customer_id' VALUE :NEW.CUSTOMER_ID,
-      'order_date' VALUE TO_CHAR(:NEW.ORDER_DATE, 'YYYY-MM-DD"T"HH24:MI:SS'),
-      'status' VALUE :NEW.STATUS,
-      'total_amount' VALUE TO_CHAR(:NEW.TOTAL_AMOUNT),
-      'currency' VALUE :NEW.CURRENCY,
-      'notes' VALUE :NEW.NOTES,
-      'created_at' VALUE TO_CHAR(:NEW.CREATED_AT, 'YYYY-MM-DD"T"HH24:MI:SS')
-    ));
+## End-to-end test
 
-  ELSIF DELETING THEN
-    v_action_type := 'DELETE';
-    v_json_data := TO_CLOB(JSON_OBJECT(
-      'id' VALUE :OLD.ID,
-      'customer_id' VALUE :OLD.CUSTOMER_ID,
-      'order_date' VALUE TO_CHAR(:OLD.ORDER_DATE, 'YYYY-MM-DD"T"HH24:MI:SS'),
-      'STATUS' VALUE :OLD.STATUS,
-      'status' VALUE TO_CHAR(:OLD.TOTAL_AMOUNT),
-      'currency' VALUE :OLD.CURRENCY,
-      'notes' VALUE :OLD.NOTES,
-      'created_at' VALUE TO_CHAR(:NEW.CREATED_AT, 'YYYY-MM-DD"T"HH24:MI:SS')
+### 1. Check that the connectors are running
 
-    ));
-  END IF;
-
-  SELECT UTL_RAW.CAST_TO_VARCHAR2(
-           UTL_ENCODE.BASE64_ENCODE(UTL_RAW.CAST_TO_RAW(v_json_data))
-         )
-  INTO v_data_base64
-  FROM DUAL;
-
-  INSERT INTO CHANGE_TRACKING (
-    TABLE_NAME,
-    TYPE,
-    DATA_CONTENT_TYPE,
-    DATA,
-    DATA_BASE64
-  ) VALUES (
-    'ORDERS',
-    v_action_type,
-    'application/json',
-    v_json_data,
-    v_data_base64
-  );
-END;
-/
+```bash
+curl -s localhost:8083/connectors?expand=status | jq '.[].status | {name, connector: .connector.state, tasks: [.tasks[].state]}'
 ```
 
-### Postgresql
+Each connector should be `RUNNING` with **one** `RUNNING` task.
 
-```sql
--- Create ORDERS table
-CREATE TABLE orders (
-    id              BIGSERIAL PRIMARY KEY,
-    customer_id     BIGINT NOT NULL,
-    order_date      DATE DEFAULT CURRENT_DATE NOT NULL,
-    status          VARCHAR(20) DEFAULT 'PENDING' NOT NULL,
-    total_amount    NUMERIC(10, 2) NOT NULL,
-    currency        VARCHAR(3) DEFAULT 'USD' NOT NULL,
-    notes           VARCHAR(500),
-    created_at      TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP NOT NULL
-);
+### 2. Make some changes
 
--- Create CHANGE_TRACKING table
-CREATE TABLE change_tracking (
-    id                  BIGSERIAL PRIMARY KEY,
-    table_name          VARCHAR(100) NOT NULL,
-    type                VARCHAR(20) NOT NULL,
-    data_content_type   VARCHAR(100),
-    data                JSONB CHECK (jsonb_typeof(data) = 'object'),
-    data_base64         TEXT,
-    created_at          TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP NOT NULL
-);
+PostgreSQL:
 
--- Trigger function for ORDERS change tracking
-CREATE OR REPLACE FUNCTION trg_orders_change_tracking_fn()
-RETURNS TRIGGER AS $$
-DECLARE
-    v_action_type TEXT;
-    v_json_data   JSONB;
-    v_data_base64 TEXT;
-BEGIN
-    IF TG_OP = 'INSERT' THEN
-        v_action_type := 'INSERT';
-        v_json_data := jsonb_build_object(
-            'id', NEW.id,
-            'customer_id', NEW.customer_id,
-            'order_date', to_char(NEW.order_date, 'YYYY-MM-DD"T"HH24:MI:SS'),
-            'status', NEW.status,
-            'total_amount', NEW.total_amount,
-            'currency', NEW.currency,
-            'notes', NEW.notes,
-            'created_at', to_char(NEW.created_at, 'YYYY-MM-DD"T"HH24:MI:SS')
-        );
-
-    ELSIF TG_OP = 'UPDATE' THEN
-        v_action_type := 'UPDATE';
-        v_json_data := jsonb_build_object(
-            'id', NEW.id,
-            'customer_id', NEW.customer_id,
-            'order_date', to_char(NEW.order_date, 'YYYY-MM-DD"T"HH24:MI:SS'),
-            'status', NEW.status,
-            'total_amount', NEW.total_amount,
-            'currency', NEW.currency,
-            'notes', NEW.notes,
-            'created_at', to_char(NEW.created_at, 'YYYY-MM-DD"T"HH24:MI:SS')
-        );
-
-    ELSIF TG_OP = 'DELETE' THEN
-        v_action_type := 'DELETE';
-        v_json_data := jsonb_build_object(
-            'id', OLD.id,
-            'customer_id', OLD.customer_id,
-            'order_date', to_char(OLD.order_date, 'YYYY-MM-DD"T"HH24:MI:SS'),
-            'status', OLD.status,
-            'total_amount', OLD.total_amount,
-            'currency', OLD.currency,
-            'notes', OLD.notes,
-            'created_at', to_char(OLD.created_at, 'YYYY-MM-DD"T"HH24:MI:SS')
-        );
-    END IF;
-
-    -- Encode JSON as base64
-    v_data_base64 := encode(convert_to(v_json_data::text, 'UTF8'), 'base64');
-
-    -- Insert into change_tracking table
-    INSERT INTO change_tracking (
-        table_name,
-        type,
-        data_content_type,
-        data,
-        data_base64
-    )
-    VALUES (
-        'ORDERS',
-        v_action_type,
-        'application/json',
-        v_json_data,
-        v_data_base64
-    );
-
-    RETURN NULL;
-END;
-$$ LANGUAGE plpgsql;
-
--- Create trigger
-CREATE TRIGGER trg_orders_change_tracking
-AFTER INSERT OR UPDATE OR DELETE ON orders
-FOR EACH ROW
-EXECUTE FUNCTION trg_orders_change_tracking_fn();
+```bash
+docker exec -i postgres psql -U postgres <<'SQL'
+INSERT INTO orders (customer_id, total_amount) VALUES (101, 150.00);
+UPDATE orders SET status = 'SHIPPED', total_amount = 175.00 WHERE customer_id = 101;
+DELETE FROM orders WHERE customer_id = 101;
+SELECT id, type, created_at, data FROM change_tracking ORDER BY id;
+SQL
 ```
 
-### Test Procedure
+(`psql` runs in autocommit mode. In a GUI client, run `COMMIT`.)
 
-```sql
--- Insert test record
+Oracle:
+
+```bash
+docker exec -i oracle sqlplus -s APP/AppPassword123@FREEPDB1 <<'SQL'
 INSERT INTO ORDERS (CUSTOMER_ID, TOTAL_AMOUNT) VALUES (101, 150.00);
-
--- Check change tracking
-SELECT * FROM CHANGE_TRACKING WHERE TABLE_NAME = 'ORDERS' ORDER BY CREATED_AT DESC;
-
--- Update record
 UPDATE ORDERS SET STATUS = 'SHIPPED', TOTAL_AMOUNT = 175.00 WHERE CUSTOMER_ID = 101;
-
--- Check for update
-SELECT * FROM CHANGE_TRACKING WHERE TYPE = 'UPDATE' AND TABLE_NAME = 'ORDERS' ORDER BY CREATED_AT DESC;
-
--- Delete record
 DELETE FROM ORDERS WHERE CUSTOMER_ID = 101;
-
--- Check for delete
-SELECT * FROM CHANGE_TRACKING WHERE TYPE = 'DELETE' AND TABLE_NAME = 'ORDERS' ORDER BY CREATED_AT DESC;
+COMMIT;
+SELECT ID, TYPE, CREATED_AT FROM CHANGE_TRACKING ORDER BY ID;
+SQL
 ```
 
----
+### 3. Consume the events
 
-## Kafka Connect Configuration (JDBC Source)c
+Events show up about 5–6 s after the commit (`timestamp.delay.interval.ms` + `poll.interval.ms`).
 
-**see: [Configuration Reference for JDBC Source Connector](https://docs.confluent.io/kafka-connectors/jdbc/10.9/source-connector/source_config_options.html)**
+```bash
+docker exec broker kafka-console-consumer --bootstrap-server broker:29092 \
+  --topic cdc.postgres.change_tracking --from-beginning \
+  --formatter-property print.key=true --timeout-ms 10000
 
-### Set oracle-source-connector.json (Save it in ./provision/connectors/oracle-source-connector.json)
+docker exec broker kafka-console-consumer --bootstrap-server broker:29092 \
+  --topic cdc.oracle.CHANGE_TRACKING --from-beginning \
+  --formatter-property print.key=true --timeout-ms 10000
+```
+
+Example record (key `1`):
+
+```json
+{"id":1,"table_name":"ORDERS","type":"INSERT","data_content_type":"application/json",
+ "data":"{\"id\": 1, \"notes\": null, \"status\": \"PENDING\", \"currency\": \"USD\", ...}",
+ "data_base64":"eyJpZCI6IDEsICJub3RlcyI6IG51bGws...","created_at":1765450000123}
+```
+
+Oracle records have the same shape, with upper-case field names (`ID`, `TYPE`, `DATA`, …) because Oracle
+returns unquoted identifiers in upper case. Add a `ReplaceField` SMT with `renames` if you need identical
+field names across databases.
+
+You can also browse the messages in kafbat UI: http://localhost:8080 → *Topics*.
+
+## Connector configuration
+
+Reference: [JDBC Source connector configuration](https://docs.confluent.io/kafka-connectors/jdbc/current/source-connector/source_config_options.html).
+These settings matter most:
+
+| Property                          | Value                                   | Why                                                                                                  |
+|-----------------------------------|-----------------------------------------|------------------------------------------------------------------------------------------------------|
+| `table.include.list`              | `public\.change_tracking` / `APP\.CHANGE_TRACKING` | Regex on the **fully qualified** table name. Replaces the legacy `table.whitelist` + `schema.pattern`. |
+| `mode`                            | `timestamp+incrementing`                | Picks up new rows reliably, even when several rows share a timestamp                                 |
+| `timestamp.columns.mapping`       | `<table regex>:[created_at]`            | Timestamp column per table (replaces `timestamp.column.name`)                                         |
+| `incrementing.column.mapping`     | `<table regex>:id`                      | Incrementing column per table (replaces `incrementing.column.name`)                                  |
+| `db.timezone`                     | `UTC`                                   | Must match the time zone `created_at` is written in                                                  |
+| `timestamp.delay.interval.ms`     | `5000`                                  | Waits before reading rows, so transactions that commit late with an earlier `created_at` are not skipped |
+| `poll.interval.ms`                | `1000`                                  | Poll frequency                                                                                       |
+| `numeric.mapping`                 | `best_fit`                              | Oracle `NUMBER(p,0)` with p ≤ 18 → `int64`. Without it (or with p ≥ 19) ids arrive as base64 Decimal bytes, e.g. `"Ag=="` |
+| `topic.prefix`                    | `cdc.<db>.`                             | Topic = prefix + table name                                                                          |
+| `transforms`                      | `ValueToKey` + `ExtractField$Key`       | Kafka key = change `id`                                                                              |
+
+To redeploy after you edit a config (this is idempotent):
+
+```bash
+cd .docker
+./provision/scripts/deploy-connector.sh provision/connectors/postgres-cdc-source.json http://localhost:8083
+```
+
+## Kafka Connect REST cheat sheet
+
+`C=postgres-cdc-source` (or `oracle-cdc-source`)
+
+```bash
+curl -s localhost:8083/connector-plugins | jq '.[].class'      # installed plugins
+curl -s localhost:8083/connectors | jq                          # list
+curl -s localhost:8083/connectors/$C/status | jq                # status (+ task stack trace if FAILED)
+curl -s localhost:8083/connectors/$C/config | jq                # config
+curl -s localhost:8083/connectors/$C/offsets | jq               # committed source offsets
+curl -s -X POST "localhost:8083/connectors/$C/restart?includeTasks=true&onlyFailed=false"
+curl -s -X PUT  localhost:8083/connectors/$C/pause
+curl -s -X PUT  localhost:8083/connectors/$C/resume
+curl -s -X PUT  localhost:8083/connectors/$C/stop               # stop (needed before resetting offsets)
+curl -s -X DELETE localhost:8083/connectors/$C/offsets          # reset offsets → re-read the whole table
+curl -s -X DELETE localhost:8083/connectors/$C                  # delete
+
+docker logs -f kafka-connect
+docker exec broker kafka-topics --bootstrap-server broker:29092 --list
+```
+
+## Troubleshooting: "connector is RUNNING but no events arrive"
+
+None of these causes produce an error. Check them in this order:
+
+1. **The change was never committed.** SQL Developer and many IDE clients have autocommit **off**. You see the
+   row in `CHANGE_TRACKING` in your own session, but the connector's session can't. Run `COMMIT`.
+2. **The table isn't where the connector looks.**
+   - `curl -s localhost:8083/connectors/$C/status` should show **one task**. Zero tasks, or the log line
+     `No tables were found`, means `table.include.list` doesn't match. The regex is case-sensitive and matches
+     the fully qualified name (Oracle: `APP\.CHANGE_TRACKING`, Postgres: `public\.change_tracking`).
+   - Oracle: don't create application tables as `SYS` / `SYSTEM`, or in the root container (`CDB$ROOT` / `XE`)
+     instead of the PDB (`FREEPDB1` / `XEPDB1`). Triggers on SYS-owned tables fail with **ORA-04089**, and that
+     failure only shows in the database log. Init scripts in the official Oracle images run as SYS in the
+     root container unless they `ALTER SESSION SET CONTAINER`.
+3. **Time zone skew.** The connector only reads rows with `created_at < DB now() − delay`, compared in
+   `db.timezone`. If `created_at` is written in a client's local zone (for example `CURRENT_TIMESTAMP` into a Postgres
+   `TIMESTAMP` column from a UTC+1 laptop), rows look like they are "in the future" and are skipped until the clock
+   catches up. Always write UTC (see [Data model](#data-model)).
+4. **Late commits.** Without `timestamp.delay.interval.ms`, a long transaction can commit rows with a
+   `created_at` older than the offset the connector already stored. Those rows are skipped **forever**.
+5. **Old offsets.** After you recreate the tables, the stored offset (`created_at`, `id`) may be ahead of the new rows.
+   Stop the connector and reset its offsets (see the cheat sheet), or run `docker compose down -v`.
+6. **Driver not visible to the connector.** JDBC drivers must be in the connector's own `lib/` folder (this
+   repo's Dockerfile puts them there). Jars dropped elsewhere on `plugin.path` sit in a different classloader and
+   give `No suitable driver found`.
+
+Useful logs:
+
+```bash
+docker logs kafka-connect 2>&1 | grep -iE 'jdbc|error|warn' | tail -50
+docker logs oracle   2>&1 | grep -iE 'ORA-|error' | tail
+docker logs postgres 2>&1 | tail
+```
+
+## Adding another database
+
+1. Add a database service with its own profile to `docker-compose.yml`. Mount an init script that creates
+   `CHANGE_TRACKING` and the trigger with the same columns, and write `created_at` in UTC.
+2. If the connector doesn't already bundle the JDBC driver (it bundles PostgreSQL, Oracle, SQL Server, jTDS and
+   SQLite), download it into the connector's `lib/` folder in `kafka-connect/Dockerfile`.
+3. Add `provision/connectors/<db>-cdc-source.json`, plus a `connect-init-<db>` service that deploys it.
+
+Example for MySQL 8 (the driver is not bundled: add `com.mysql:mysql-connector-j` to the Dockerfile):
 
 ```json
 {
-   "name": "oracle-source-connector",
-   "config": {
-      "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
-      "connection.url": "jdbc:oracle:thin:@oracledb:1521/XEPDB1",
-      "connection.oracle.jdbc.ReadTimeout": "45000",
-      "connection.user": "SYSTEM",
-      "connection.password": "MySecurePassword123",
-      "table.whitelist": "CHANGE_TRACKING",
-      "table.blacklist": "",
-      "schema.pattern": "SYSTEM",
-      "mode": "timestamp+incrementing",
-      "timestamp.column.name": "CREATED_AT",
-      "incrementing.column.name": "ID",
-      "topic.prefix": "oracle_events_",
-      "poll.interval.ms": 5000,
-      "key.converter": "org.apache.kafka.connect.json.JsonConverter",
-      "value.converter": "org.apache.kafka.connect.json.JsonConverter",
-      "value.converter.schemas.enable": false,
-      "topic.creation.enable": true,
-      "topic.creation.default.replication.factor": 3,
-      "topic.creation.default.partitions": 5
-   }
+  "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+  "connection.url": "jdbc:mysql://mysql:3306/app",
+  "connection.user": "${env:MYSQL_USER}",
+  "connection.password": "${env:MYSQL_PASSWORD}",
+  "table.include.list": "app\\.change_tracking",
+  "mode": "timestamp+incrementing",
+  "timestamp.columns.mapping": "app\\.change_tracking:[created_at]",
+  "incrementing.column.mapping": "app\\.change_tracking:id",
+  "db.timezone": "UTC",
+  "timestamp.delay.interval.ms": "5000",
+  "topic.prefix": "cdc.mysql."
 }
 ```
 
-### Set postgres-source-connector.json (Save it in ./provision/connectors/postgres-source-connector.json)
-```json
-{
-  "name": "postgres-source-connector",
-  "config": {
-    "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
-    "connection.url": "jdbc:postgresql://postgres:5432/postgres",
-    "connection.user": "postgres",
-    "connection.password": "postgres",
+## Limitations and production notes
 
-    "table.whitelist": "change_tracking",
-    "table.blacklist": "",
-    "schema.pattern": "public",
+- **The outbox grows forever.** Purge processed rows periodically (for example, delete rows older than N days), or
+  partition the table by `created_at`.
+- **Polling adds latency** (poll interval + delay). It also adds load: keep the `(created_at, id)` index.
+- **At-least-once delivery.** After a restart the connector can re-send the last batch. Consumers should
+  de-duplicate on the record key (`id`).
+- **Ordering.** Topics have 1 partition here, so all changes are in order. With more partitions, key by the
+  business id (e.g. order id) to keep per-entity ordering.
+- **Payload size.** The Oracle trigger builds JSON in a `VARCHAR2(4000)`. Use `CLOB` / `DBMS_LOB` for larger rows.
+- **Security.** The credentials in `.env` are for local use only. In production, use a secrets backend config provider
+  (Vault, AWS Secrets Manager, files) and a dedicated read-only DB user for the connector.
 
-    "mode": "timestamp+incrementing",
-    "timestamp.column.name": "created_at",
-    "incrementing.column.name": "id",
+## Versions
 
-    "topic.prefix": "postgres_events_",
-    "poll.interval.ms": 5000,
+| Component                      | Version              |
+|--------------------------------|----------------------|
+| Confluent Platform (Kafka 4.x) | 8.4.1                |
+| Kafka Connect JDBC             | 10.9.10              |
+| PostgreSQL JDBC driver         | 42.7.15              |
+| Oracle JDBC driver (`ojdbc17`) | 23.26.4.0.0          |
+| PostgreSQL                     | 19                   |
+| Oracle Database Free (23ai)    | 23.26.4              |
+| kafbat UI                      | v1.5.1               |
 
-    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
-    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
-    "value.converter.schemas.enable": false,
+To upgrade, change the version in `.docker/.env`, then run `docker compose … up -d --build`.
 
-    "topic.creation.enable": true,
-    "topic.creation.default.replication.factor": 1,
-    "topic.creation.default.partitions": 1
-  }
-}
-```
+## License
 
-### Deploy connector
-```bash
-   curl -X POST -H "Content-Type: application/json" \
-   --data @./provision/connectors/oracle-source-connector.json \
-   http://localhost:8083/connectors || true && wait
-```
-
-### Check connector status
-```bash
-  curl -s http://localhost:8083/connectors/oracle-source-connector/status | jq
-```
-
-### Check connector config
-```bash
-   curl -s http://localhost:8083/connectors/oracle-source-connector/config | jq
-```
-
-### Check connector offsets
-```bash
-  curl -s http://localhost:8083/connectors/oracle-source-connector/offsets | jq .
-```
-
-### Restart the connector
-```bash
-  curl -X POST http://localhost:8083/connectors/oracle-source-connector/restart
-```
-
-### Pause the connector
-```bash
-   curl -X PUT -H "Content-Type: application/json" \
-   --data '{"paused":true}' \
-   http://localhost:8083/connectors/oracle-source-connector/pause
-```
-
-### Stop the connector
-```bash
-   curl -X PUT -H "Content-Type: application/json" \
-   --data '{"paused":true}' \
-   http://localhost:8083/connectors/oracle-source-connector/stop
-```
-
-### Resume the connector
-```bash
-   curl -X PUT -H "Content-Type: application/json" \
-     --data '{"paused":false}' \
-     http://localhost:8083/connectors/oracle-source-connector/resume
-```
-
-### Delete connector
-```bash
-  curl -X DELETE http://localhost:8083/connectors/oracle-source-connector
-```
-
-### Check kafka-connect logs
-```batch
-   docker logs -f kafka-connect
-```
-
-### Check kafka topics
-```bash
-  docker exec kafka kafka-topics --bootstrap-server localhost:9092 --list | grep oracle
-```
-
-### Delete connector offset topic (this forces the connector to start from scratch):
-```bash
-  docker exec -it kafka kafka-topics --bootstrap-server localhost:9092 --delete --topic docker-connect-offsets
-```
-
-
+See [LICENSE](LICENSE).

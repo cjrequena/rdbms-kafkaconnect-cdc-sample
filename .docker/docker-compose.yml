@@ -1,252 +1,249 @@
+# =====================================================================================================================
+# rdbms-kafkaconnect-cdc-sample
+#
+# Core services (always started): broker, schema-registry, kafka-connect, kafbat-ui
+# Database profiles (pick one or more):
+#   docker compose --profile postgres up -d --build
+#   docker compose --profile oracle   up -d --build
+#   docker compose --profile postgres --profile oracle up -d --build
+# Each profile also starts a one-shot "connect-init-<db>" job that registers that database's source connector.
+# =====================================================================================================================
+name: rdbms-cdc
+
+# CP 8.x images ship without curl/wget, so HTTP healthchecks use bash's /dev/tcp.
+x-healthcheck-defaults: &healthcheck-defaults
+  interval: 10s
+  timeout: 10s
+  retries: 30
+  start_period: 20s
+
 services:
-  broker-1:
-    image: confluentinc/cp-kafka:${KAFKA_VERSION}
-    hostname: broker-1
-    container_name: broker-1
-    user: root
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.2
+  # -------------------------------------------------------------------------------------------------------------------
+  # Kafka broker + controller (KRaft, single node)
+  # -------------------------------------------------------------------------------------------------------------------
+  broker:
+    image: confluentinc/cp-kafka:${CP_VERSION}
+    container_name: broker
+    hostname: broker
+    restart: unless-stopped
     ports:
-      - "9092:9092"
-      - "9101:9101"
+      - "9092:9092"   # clients on the host: localhost:9092
     environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID}
       KAFKA_NODE_ID: 1
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT'
-      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://broker-1:29092,PLAINTEXT_HOST://localhost:9092'
-      KAFKA_LISTENERS: 'PLAINTEXT://broker-1:29092,CONTROLLER://broker-1:29093,PLAINTEXT_HOST://0.0.0.0:9092'
-      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
-      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
-      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@broker-1:29093'
-      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@broker:29093
+      KAFKA_LISTENERS: PLAINTEXT://broker:29092,CONTROLLER://broker:29093,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Single-node settings
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_JMX_PORT: 9101
-      KAFKA_JMX_HOSTNAME: localhost
-      KAFKA_CONFLUENT_METRICS_REPORTER_BOOTSTRAP_SERVERS: broker-1:29092
-      KAFKA_CONFLUENT_METRICS_REPORTER_TOPIC_REPLICAS: 1
-      KAFKA_CONFLUENT_METRICS_ENABLE: 'true'
-      KAFKA_CONFLUENT_SUPPORT_CUSTOMER_ID: anonymous
-      KAFKA_LOG_DIRS: '/var/lib/kafka/data'
-      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
     volumes:
       - kafka-data:/var/lib/kafka/data
-  #---------------------------------------------------------------------------------------------------------------------
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server broker:29092 > /dev/null 2>&1"]
+
+  # -------------------------------------------------------------------------------------------------------------------
+  # Schema Registry (only needed if you switch the converters to Avro / Protobuf / JSON Schema)
+  # -------------------------------------------------------------------------------------------------------------------
   schema-registry:
-    image: confluentinc/cp-schema-registry:${SCHEMA_REGISTRY_VERSION}
-    hostname: schema-registry
+    image: confluentinc/cp-schema-registry:${CP_VERSION}
     container_name: schema-registry
+    hostname: schema-registry
+    restart: unless-stopped
     depends_on:
-      - broker-1
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.3
+      broker:
+        condition: service_healthy
     ports:
       - "8081:8081"
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
-      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: 'broker-1:29092'
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: broker:29092
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
-  #---------------------------------------------------------------------------------------------------------------------
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8081 && printf 'GET /subjects HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+
+  # -------------------------------------------------------------------------------------------------------------------
+  # Kafka Connect (custom image: JDBC source connector + current Oracle/PostgreSQL drivers)
+  # -------------------------------------------------------------------------------------------------------------------
   kafka-connect:
-    image: confluentinc/cp-kafka-connect:${KAFKA_CONNECT_VERSION}
-    hostname: kafka-connect
+    build:
+      context: ./kafka-connect
+      args:
+        CP_VERSION: ${CP_VERSION}
+        KAFKA_CONNECT_JDBC_VERSION: ${KAFKA_CONNECT_JDBC_VERSION}
+        POSTGRES_JDBC_VERSION: ${POSTGRES_JDBC_VERSION}
+        ORACLE_JDBC_VERSION: ${ORACLE_JDBC_VERSION}
+    image: rdbms-cdc/kafka-connect:${CP_VERSION}-jdbc-${KAFKA_CONNECT_JDBC_VERSION}
     container_name: kafka-connect
+    hostname: kafka-connect
+    restart: unless-stopped
     depends_on:
-      broker-1:
-        condition: service_started
-      schema-registry:
-        condition: service_started
-      oracledb:
+      broker:
         condition: service_healthy
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.4
+      schema-registry:
+        condition: service_healthy
     ports:
       - "8083:8083"
     environment:
-      CONNECT_BOOTSTRAP_SERVERS: 'broker-1:29092'
+      CONNECT_BOOTSTRAP_SERVERS: broker:29092
       CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
       CONNECT_REST_PORT: 8083
-      CONNECT_GROUP_ID: compose-connect-group
+      CONNECT_GROUP_ID: rdbms-cdc-connect
 
-      # Storage topics
-      CONNECT_CONFIG_STORAGE_TOPIC: docker-connect-configs
+      # Internal topics (single node => replication factor 1)
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status
       CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
-      CONNECT_OFFSET_STORAGE_TOPIC: docker-connect-offsets
       CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
-      CONNECT_OFFSET_FLUSH_INTERVAL_MS: 10000
-      CONNECT_STATUS_STORAGE_TOPIC: docker-connect-status
       CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_FLUSH_INTERVAL_MS: 10000
 
-      # JSON Converters for data (simpler than Avro)
+      # Default converters: schemaless JSON. Connectors can override these.
       CONNECT_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
       CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
-
-      # Avro Converters for data
+      # Avro alternative:
       # CONNECT_KEY_CONVERTER: io.confluent.connect.avro.AvroConverter
       # CONNECT_KEY_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081
       # CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter
       # CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081
 
-      # Converters for internal topics
-      CONNECT_INTERNAL_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
-      CONNECT_INTERNAL_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
-      CONNECT_INTERNAL_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
-      CONNECT_INTERNAL_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      # Let source connectors create their topics (topic.creation.* in the connector config)
+      CONNECT_TOPIC_CREATION_ENABLE: "true"
 
-      # Plugin path
-      CONNECT_PLUGIN_PATH: "/usr/share/java,/usr/share/confluent-hub-components,/etc/kafka-connect/jars"
-      CONNECT_LOG4J_LOGGERS: org.apache.zookeeper=ERROR,org.I0Itec.zkclient=ERROR,org.reflections=ERROR
+      # Secrets: connector configs say ${env:VAR} instead of holding passwords inline
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      ORACLE_APP_USER: ${ORACLE_APP_USER}
+      ORACLE_APP_PASSWORD: ${ORACLE_APP_PASSWORD}
+      ORACLE_SERVICE: ${ORACLE_SERVICE}
 
-    volumes:
-      - ./provision/connectors:/usr/share/confluent-hub-components
-      - ./provision/jdbc-drivers:/etc/kafka-connect/jars
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      CONNECT_LOG4J_LOGGERS: org.reflections=ERROR,io.confluent.connect.jdbc=INFO
+    healthcheck:
+      <<: *healthcheck-defaults
+      start_period: 30s
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8083 && printf 'GET /connectors HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
 
-    command:
-      - bash
-      - -c
-      - |
-        echo "Installing JDBC connector..."
-        confluent-hub install --no-prompt confluentinc/kafka-connect-jdbc:10.9.0
-
-        echo "Starting Kafka Connect..."
-        /etc/confluent/docker/run &
-
-        echo "Waiting for Kafka Connect REST API..."
-        until curl -s http://localhost:8083/connectors > /dev/null; do
-          echo "Waiting for connect to start..."
-          sleep 5
-        done
-
-        wait
-  #---------------------------------------------------------------------------------------------------------------------
-  rest-proxy:
-    image: confluentinc/cp-kafka-rest:${KAFKA_REST_VERSION}
-    hostname: rest-proxy
-    container_name: rest-proxy
-    depends_on:
-      - broker-1
-      - schema-registry
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.7
-    ports:
-      - "8082:8082"
-    environment:
-      KAFKA_REST_HOST_NAME: rest-proxy
-      KAFKA_REST_BOOTSTRAP_SERVERS: 'broker-1:29092'
-      KAFKA_REST_LISTENERS: "http://0.0.0.0:8082"
-      KAFKA_REST_SCHEMA_REGISTRY_URL: 'http://schema-registry:8081'
-  #---------------------------------------------------------------------------------------------------------------------
-  control-center:
-    image: confluentinc/cp-enterprise-control-center:${CONTROL_CENTER_VERSION}
-    hostname: control-center
-    container_name: control-center
-    depends_on:
-      - broker-1
-      - schema-registry
-      - kafka-connect
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.8
-    ports:
-      - "9021:9021"
-    environment:
-      CONTROL_CENTER_BOOTSTRAP_SERVERS: 'broker-1:29092'
-      CONTROL_CENTER_CONNECT_CONNECT-DEFAULT_CLUSTER: 'kafka-connect:8083'
-      CONTROL_CENTER_KSQL_KSQLDB1_URL: "http://ksqldb-server:8088"
-      CONTROL_CENTER_KSQL_KSQLDB1_ADVERTISED_URL: "http://localhost:8088"
-      CONTROL_CENTER_SCHEMA_REGISTRY_URL: "http://schema-registry:8081"
-      CONTROL_CENTER_REPLICATION_FACTOR: 1
-      CONTROL_CENTER_INTERNAL_TOPICS_PARTITIONS: 1
-      CONTROL_CENTER_MONITORING_INTERCEPTOR_TOPIC_PARTITIONS: 1
-      CONFLUENT_METRICS_TOPIC_REPLICATION: 1
-      PORT: 9021
-  #---------------------------------------------------------------------------------------------------------------------
+  # -------------------------------------------------------------------------------------------------------------------
+  # kafbat UI — browse topics/messages and manage connectors: http://localhost:8080
+  # -------------------------------------------------------------------------------------------------------------------
   kafbat-ui:
     image: ghcr.io/kafbat/kafka-ui:${KAFBAT_UI_VERSION}
     container_name: kafbat-ui
     hostname: kafbat-ui
+    restart: unless-stopped
     depends_on:
-      - broker-1
-      - schema-registry
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.9
+      broker:
+        condition: service_healthy
     ports:
-      - "18080:8080"
+      - "8080:8080"
     environment:
-      DYNAMIC_CONFIG_ENABLED: 'true'
-      # Define your Kafka cluster (this matches your setup)
+      DYNAMIC_CONFIG_ENABLED: "true"
       KAFKA_CLUSTERS_0_NAME: local
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: 'broker-1:29092'
-      # Optional: Connect Schema Registry for Avro/Protobuf decoding
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: broker:29092
       KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081
-      # Optional: enable basic auth (disabled by default)
-      # AUTH_TYPE: 'LOGIN_FORM'
-      # SPRING_SECURITY_USER_NAME: admin
-      # SPRING_SECURITY_USER_PASSWORD: admin
-    volumes:
-      - kafbat-data:/etc/kafkaui
-      #- .provision/kafbat-dynamic-config.yaml:/etc/kafkaui/dynamic_config.yaml # Optional: store UI config for persistence
-  #---------------------------------------------------------------------------------------------------------------------
-  oracledb:
-    image: container-registry.oracle.com/database/express:${ORACLE_EXPRESS_VERSION}
-    platform: linux/amd64  # ✅ Fix for M1/M2 Mac issues
-    container_name: oracledb
-    hostname: oracledb
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.10
-    ports:
-      - "1521:1521"  # Oracle listener
-      - "5500:5500"  # Oracle EM Express
-    environment:
-      - ORACLE_PWD=MySecurePassword123
-      - ORACLE_CHARACTERSET=AL32UTF8
-    volumes:
-      - oracledb_data:/opt/oracle/oradata
-      - $PWD/provision/oracledb/V1.0__init_db.sql:/container-entrypoint-initdb.d/1-schema.sql
-      - $PWD/provision/oracledb/V1.0__init_db.sql:/opt/oracle/scripts/setup/1-schema.sql
-    healthcheck:
-      test: ["CMD", "bash", "-c", "echo exit | sqlplus -s SYSTEM/MySecurePassword123@XEPDB1 || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 60s
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: kafka-connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+
+  # ===================================================================================================================
+  # Profile: postgres
+  # ===================================================================================================================
   postgres:
+    profiles: [postgres]
     image: postgres:${POSTGRES_VERSION}
     container_name: postgres
     hostname: postgres
+    restart: unless-stopped
     ports:
       - "5432:5432"
-    networks:
-      local-network:
-        ipv4_address: 171.28.1.11
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      PGDATA: /data/postgres
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      TZ: UTC
     volumes:
-      - postgres-data:/data/postgres
-      - $PWD/provision/postgres/V1.0__init_db.sql:/docker-entrypoint-initdb.d/1-schema.sql
-#---------------------------------------------------------------------------------------------------------------------
+      # Postgres 18+ images keep data under /var/lib/postgresql/<major>/docker, so mount the parent directory
+      - postgres-data:/var/lib/postgresql
+      - ./provision/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+
+  connect-init-postgres:
+    profiles: [postgres]
+    image: curlimages/curl:latest
+    container_name: connect-init-postgres
+    depends_on:
+      kafka-connect:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./provision/connectors:/connectors:ro
+      - ./provision/scripts:/scripts:ro
+    entrypoint: ["sh", "/scripts/deploy-connector.sh", "/connectors/postgres-cdc-source.json"]
+    restart: "no"
+
+  # ===================================================================================================================
+  # Profile: oracle  (Oracle Database 23ai Free; native arm64 + amd64; no registry login needed)
+  # ===================================================================================================================
+  oracle:
+    profiles: [oracle]
+    image: gvenzl/oracle-free:${ORACLE_VERSION}
+    container_name: oracle
+    hostname: oracle
+    restart: unless-stopped
+    ports:
+      - "1521:1521"
+    environment:
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD}        # SYS / SYSTEM password
+      APP_USER: ${ORACLE_APP_USER}               # application schema created in FREEPDB1
+      APP_USER_PASSWORD: ${ORACLE_APP_PASSWORD}
+      TZ: UTC
+    volumes:
+      - oracle-data:/opt/oracle/oradata
+      # Runs once, when the database is first created (after APP_USER exists)
+      - ./provision/oracle:/container-entrypoint-initdb.d:ro
+    healthcheck:
+      <<: *healthcheck-defaults
+      start_period: 60s
+      test: ["CMD", "healthcheck.sh"]
+
+  connect-init-oracle:
+    profiles: [oracle]
+    image: curlimages/curl:latest
+    container_name: connect-init-oracle
+    depends_on:
+      kafka-connect:
+        condition: service_healthy
+      oracle:
+        condition: service_healthy
+    volumes:
+      - ./provision/connectors:/connectors:ro
+      - ./provision/scripts:/scripts:ro
+    entrypoint: ["sh", "/scripts/deploy-connector.sh", "/connectors/oracle-cdc-source.json"]
+    restart: "no"
+
 volumes:
   kafka-data:
-  kafbat-data:
-  oracledb_data:
   postgres-data:
-#---------------------------------------------------------------------------------------------------------------------
+  oracle-data:
+
 networks:
-  local-network:
-    name: sample-network.local
-    driver: bridge
-    ipam:
-      driver: default
-      config:
-        - subnet: 171.28.0.0/16
+  default:
+    name: rdbms-cdc.local
