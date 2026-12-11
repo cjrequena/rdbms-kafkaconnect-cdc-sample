@@ -1,0 +1,38 @@
+{
+  "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+  "tasks.max": "1",
+
+  "connection.url": "jdbc:oracle:thin:@//oracle:1521/${env:ORACLE_SERVICE}",
+  "connection.user": "${env:ORACLE_APP_USER}",
+  "connection.password": "${env:ORACLE_APP_PASSWORD}",
+  "connection.oracle.jdbc.ReadTimeout": "45000",
+  "dialect.name": "OracleDatabaseDialect",
+
+  "table.include.list": "APP\\.CHANGE_TRACKING",
+  "mode": "timestamp+incrementing",
+  "timestamp.columns.mapping": "APP\\.CHANGE_TRACKING:[CREATED_AT]",
+  "incrementing.column.mapping": "APP\\.CHANGE_TRACKING:ID",
+  "db.timezone": "UTC",
+  "timestamp.delay.interval.ms": "5000",
+  "poll.interval.ms": "1000",
+  "batch.max.rows": "500",
+  "numeric.mapping": "best_fit",
+
+  "topic.prefix": "cdc.oracle.",
+  "topic.creation.default.replication.factor": "1",
+  "topic.creation.default.partitions": "1",
+
+  "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "key.converter.schemas.enable": "false",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+
+  "transforms": "copyIdToKey,extractKey",
+  "transforms.copyIdToKey.type": "org.apache.kafka.connect.transforms.ValueToKey",
+  "transforms.copyIdToKey.fields": "ID",
+  "transforms.extractKey.type": "org.apache.kafka.connect.transforms.ExtractField$Key",
+  "transforms.extractKey.field": "ID",
+
+  "errors.log.enable": "true",
+  "errors.log.include.messages": "true"
+}

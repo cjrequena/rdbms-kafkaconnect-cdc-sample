@@ -1,10 +1,17 @@
+##############################################
+# AI tooling (Kiro, Claude, agent skills)
+##############################################
+.agent/
+.agents/
+.claude/
+.kiro/
+
 ###############
 # Directories
 ###############
 bin/
 gen/
 target/
-.docker/provision/connectors/confluentinc-kafka-connect-jdbc
 
 ###############
 # Java class files

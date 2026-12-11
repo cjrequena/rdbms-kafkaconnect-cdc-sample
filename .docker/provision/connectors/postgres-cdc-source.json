@@ -1,0 +1,37 @@
+{
+  "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+  "tasks.max": "1",
+
+  "connection.url": "jdbc:postgresql://postgres:5432/${env:POSTGRES_DB}",
+  "connection.user": "${env:POSTGRES_USER}",
+  "connection.password": "${env:POSTGRES_PASSWORD}",
+  "dialect.name": "PostgreSqlDatabaseDialect",
+
+  "table.include.list": "public\\.change_tracking",
+  "mode": "timestamp+incrementing",
+  "timestamp.columns.mapping": "public\\.change_tracking:[created_at]",
+  "incrementing.column.mapping": "public\\.change_tracking:id",
+  "db.timezone": "UTC",
+  "timestamp.delay.interval.ms": "5000",
+  "poll.interval.ms": "1000",
+  "batch.max.rows": "500",
+  "numeric.mapping": "best_fit",
+
+  "topic.prefix": "cdc.postgres.",
+  "topic.creation.default.replication.factor": "1",
+  "topic.creation.default.partitions": "1",
+
+  "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "key.converter.schemas.enable": "false",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+
+  "transforms": "copyIdToKey,extractKey",
+  "transforms.copyIdToKey.type": "org.apache.kafka.connect.transforms.ValueToKey",
+  "transforms.copyIdToKey.fields": "id",
+  "transforms.extractKey.type": "org.apache.kafka.connect.transforms.ExtractField$Key",
+  "transforms.extractKey.field": "id",
+
+  "errors.log.enable": "true",
+  "errors.log.include.messages": "true"
+}
