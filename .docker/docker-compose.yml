@@ -11,11 +11,12 @@
 name: rdbms-cdc
 
 # CP 8.x images ship without curl/wget, so HTTP healthchecks use bash's /dev/tcp.
+# Values come from .env (HEALTHCHECK_*); the fallbacks after ":-" apply when a variable is unset.
 x-healthcheck-defaults: &healthcheck-defaults
-  interval: 10s
-  timeout: 10s
-  retries: 30
-  start_period: 20s
+  interval: ${HEALTHCHECK_INTERVAL:-10s}
+  timeout: ${HEALTHCHECK_TIMEOUT:-10s}
+  retries: ${HEALTHCHECK_RETRIES:-30}
+  start_period: ${HEALTHCHECK_START_PERIOD:-20s}
 
 services:
   # -------------------------------------------------------------------------------------------------------------------
@@ -136,7 +137,7 @@ services:
       CONNECT_LOG4J_LOGGERS: org.reflections=ERROR,io.confluent.connect.jdbc=INFO
     healthcheck:
       <<: *healthcheck-defaults
-      start_period: 30s
+      start_period: ${KAFKA_CONNECT_HEALTHCHECK_START_PERIOD:-30s}
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8083 && printf 'GET /connectors HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
 
   # -------------------------------------------------------------------------------------------------------------------
@@ -221,7 +222,7 @@ services:
       - ./provision/oracle:/container-entrypoint-initdb.d:ro
     healthcheck:
       <<: *healthcheck-defaults
-      start_period: 60s
+      start_period: ${ORACLE_HEALTHCHECK_START_PERIOD:-60s}
       test: ["CMD", "healthcheck.sh"]
 
   connect-init-oracle:

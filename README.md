@@ -79,7 +79,7 @@ Choose this approach when you can't get replication/LogMiner privileges, when yo
 
 ```
 .docker/
-├── .env                                  # versions, credentials
+├── .env                                  # versions, credentials, healthcheck timings
 ├── docker-compose.yml                    # core stack + one profile per database
 ├── kafka-connect/Dockerfile              # Connect worker with the JDBC connector + current drivers baked in
 └── provision/
